@@ -1,0 +1,29 @@
+{
+  "name": "dsh-baseline-elite",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "基线精修：以鲸英与百炼两份 preset 的目标为准绳，覆盖并改进 dsh 内置标准 / PTC / 创造三模式",
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "agent-preset",
+    "baseline",
+    "verification",
+    "prefix-cache"
+  ],
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.3.0-rc.5 <0.5.0"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

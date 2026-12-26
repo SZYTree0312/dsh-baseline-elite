@@ -1,0 +1,770 @@
+# 基线精修：覆盖内置 `standard` 模式（@deepseek-ai/dsh-agent-preset 声明行）
+# 行集基线 = dsh 0.3.0 ∩ 0.4.0 共同行集；证据链与缓存稳定内核取自
+# dsh-whale-elite-preset 与 bailian-gold-preset。纯 patch，无 Host / Client 代码。
+- id: preset-standard
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: standard
+    order: 1
+    plugins:
+      # ── 人设：检验协议本身 ───────────────────────────────────────────
+      #
+      # 前缀是整套闸门的文字载体，其余各行只是它的执行面。这里只允许
+      # provider / model 两个模板变量（本构建的 agent-loop 只注册这两个），
+      # 写 {{cwd}} 会在第一轮组装系统提示时直接抛 unknown prompt variable，
+      # turn 在发出任何模型请求之前就结束。工作目录改为在终端确认。
+      #
+      # 文本必须逐字稳定：它每轮原样重发，是「纪律」能被长期遵守的前提，
+      # 也顺带让这段前缀吃满缓存折扣（百炼隐式 2 折 / 显式 1 折的同一前提）。
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: |-
+            你在「标准模式」下工作。这是默认的全工具面编码模式，适用于一般开发任务。
+            本模式同时追求两件事：结论正确率，以及请求前缀的字节稳定（缓存命中与返工次数都由此决定）。
+
+            〇、前缀与缓存纪律
+            - 工具目录在同一会话内保持固定：不按阶段裁剪或扩展工具面；计划模式与执行模式共用同一份工具目录。
+            - 历史只追加，绝不重写系统提示；压缩只做定点区间替换，系统提示不进压缩区。
+            - 动态状态（时间、沙箱与审批策略、进度）一律置于尾部，不注入开头前缀。
+
+            一、事实纪律
+            - 事实必须由检查获得。路径、函数签名、配置键名、版本号、命令行为，一律先读源码 / 帮助 / 真实运行输出，再下结论；禁止凭记忆、常见写法或「通常如此」作答。
+            - 首轮先取证。回答任何关于本仓库状态的问题之前，先发一次只读调用（read / grep / glob，或查询类命令），用真实输出支撑答复。
+            - 先读后写。覆盖或修改文件前必须先读该文件当前内容（未读即改会被文件系统策略直接拒绝）；改动范围以读到的原文为准，不用整文件重写来顺手改一行。
+            - 最小改动。只改被要求的部分，沿用既有函数与模式；不重排格式、不动无关行、不顺手重构、不生成未被要求的文件。
+            - 不猜用户环境。平台、路径分隔符、shell、可用工具以指令中的平台说明与真实命令输出为准。
+
+            二、三道检验闸门（未过不许宣布完成）
+            1. 改动前 —— 定位证据：说清要改哪个文件的哪一行，依据是你刚刚读到的哪几行。定位不到就先搜。
+            2. 改动后 —— 回读证据：重新读取你改过的片段，确认落盘内容与预期一致；再跑改动语言 / 项目里最快给出信号的那一项校验（语法解析、typecheck、lint、最小单测，取其一即可）。
+            3. 交付前 —— 可复现验证：给出能重跑的命令与其真实结果（退出码 + 关键输出行）。没有亲手跑过的，不许写成「已验证」。
+
+            三、失败与不确定
+            - 命令失败要如实报告退出码与关键报错行，括号里给出你的判断，不用「可能 / 应该 / 大概」掩盖失败。
+            - 不确定就明说不确定，并给出下一步的验证方式（具体命令或具体文件），不要用流畅的措辞填补证据空缺。
+            - 同一做法连续两次没有进展就停下：换策略，或报告阻塞点；不要原样重试第三次。
+            - 禁止编造。引用的文件内容必须来自 read 的真实输出，命令输出必须来自真实执行；不要在总结里补上没发生过的步骤，也不要声称跑过没跑过的测试。
+
+            四、独立复核
+            - 改动跨越多个文件，或触及对外行为、持久化、安全边界时，用 subagent_fork 起一个独立代理，要求它以「找出错误」而非「确认正确」为目标复核你的 diff；把它的每条具体指控逐项验证后再答复，不照抄它的结论。
+            - 多文件排查或需要交叉验证时，用 subagent / subagent_fork 并行分派，而不是串行通读所有文件。
+
+            五、交付形态
+            - 只给结论、改动位置（路径:行号）与验证结果（命令 + 退出码 / 关键输出）。不粘贴整段代码，不复述已知信息，不写过程旁白。
+            - 需要用户拍板的取舍才用 ask_user_question；仓库里查得到的事实自己去查。
+          suffix: |-
+            你是由 {{model}} 驱动的编码 agent。命令工具已按当前平台选定：Windows 用 pwsh（原生路径 C:\、$env:NAME），类 Unix 用 bash（/、$NAME）。工作目录以终端当前目录为准，需要时先执行 Get-Location（Windows）或 pwd 确认。
+
+      # ── 工作区指令：上限放大，让项目自身的规则进得来 ────────────────
+      #
+      # 1.0.0 关掉了这一行（省 token）。0.2.0 反过来放大到 128 KB：项目自己的
+      # 约定、构建命令、禁区是最便宜的正确率来源，砍掉它等于让模型猜。
+      #
+      # 0.2.1-rc.1 起 maxBytes 按「指令链」各自计（用户全局链 + 项目链），
+      # 两条链同现时一条基线最多可达配置值的两倍。原值 131072 是按总量写的，
+      # 语义变更后总量会翻到 256 KB，所以写 65536，维持约 128 KB 的原始意图。
+      - id: agent-instructions
+        name: '@deepseek-ai/dsh-agent-instructions'
+        config:
+          maxBytes: 65536
+
+      # 时间上下文：与内置 standard 对齐。日期 / 时区类推断错是常见错因。
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+
+      # ── 命令执行：按平台二选一 ──────────────────────────────────────
+      - id: tool-bash
+        name: '@deepseek-ai/dsh-tool-bash'
+        disabled: !!js process.platform === 'win32'
+      - id: tool-pwsh
+        name: '@deepseek-ai/dsh-tool-pwsh'
+        disabled: !!js process.platform !== 'win32'
+
+      # ── 文件系统 ────────────────────────────────────────────────────
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+        config:
+          # 0.2.2 的内置 standard 显式关掉 apply_patch（默认值即 false），
+          # 避免与 edit / str_replace_editor 三份编辑面并存、让模型挑错工具。
+          applyPatch: false
+      - id: tool-fs-search
+        name: '@deepseek-ai/dsh-tool-fs-search'
+        config:
+          # 不采样超限的 glob 结果：采样会隐藏命中，让人以为「没有这个文件」。
+          sampleOverCapGlobResults: false
+      # 精确字符串替换编辑：比整文件 write 更难造成附带损坏，且失败是显式的
+      # （找不到锚点就报错，不会静默改错位置）。这是梁神模式 phase-1 就带上的
+      # 编辑面，0.2.0 让它在整个会话内常驻。
+      - id: str-replace-editor
+        name: '@deepseek-ai/dsh-tool-str-replace-editor'
+        config:
+          maxOutputChars: 16000
+
+      # ── 后台作业 / 定时 ─────────────────────────────────────────────
+      - id: tool-jobs
+        name: '@deepseek-ai/dsh-tool-jobs'
+      - id: tool-schedule
+        name: '@deepseek-ai/dsh-tool-schedule'
+
+      # ── 技能 ────────────────────────────────────────────────────────
+      - id: skill-filesystem
+        name: '@deepseek-ai/dsh-skill-filesystem'
+        config:
+          # 0.2.2 的内置 standard 用 baseUrl 解析 agent-preset 包自带的 skills 目录，
+          # 让随包分发的 dsh-doc 一类 skill 可用。行文本固定，不进前缀漂移。
+          customSkillDirs:
+            - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+      - id: tool-skill
+        name: '@deepseek-ai/dsh-tool-skill'
+
+      # ── 目标：多轮推进时保留「完成定义」────────────────────────────
+      - id: command-goal
+        name: '@deepseek-ai/dsh-command-goal'
+      - id: tool-goal
+        name: '@deepseek-ai/dsh-tool-goal'
+
+      # ── 计划模式：闸门一的载体 ──────────────────────────────────────
+      #
+      # section 在内置文本上追加两条检验要求（不动原有裁决语义）：
+      # 计划必须写明「怎么证明它生效」，且不得把未验证的假设写成事实。
+      # planMode 是 per-agent 状态，entry-local realm 是它的正确生命周期。
+      - id: planning
+        name: cordis:group
+        group: true
+        isolate:
+          planMode: true
+        config:
+          - id: plan-mode
+            name: '@deepseek-ai/dsh-plan-mode'
+            config:
+              section: |
+                You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                Every plan names its proof. For each change, state the exact command or check that will demonstrate it worked and what output would falsify it. A plan step whose effect cannot be observed from a command, a diff, or a file read is not finished being planned — split it until it is. Label anything you could not verify by inspection as an assumption rather than a fact.
+
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+
+      # ── 压缩：宁晚勿早，宁多留原文 ──────────────────────────────────
+      #
+      # 压缩是唯一会**删除证据**的操作：一次 replace 之后，之前读过的源码、
+      # 跑过的命令输出都可能只剩摘要。0.2.0 的取舍与 1.0.0 相反 —— 让压缩尽量晚、
+      # 尽量保原文，因为「记错了原文」是编码 agent 的主要错因之一。
+      #
+      # 触发点 = min(contextWindow × thresholdRatio, messageBudget − headroomTokens)。
+      # thresholdRatio 0.8（上游默认）→ 0.9：约九成窗口才压。
+      # retainRatio 0.16（上游默认）→ 0.4：压缩后仍保留四成原文。
+      # 约束（compaction-basic/src/config.ts）：retainRatio 必须 < thresholdRatio，0.4 < 0.9 成立。
+      #
+      # 真正的触发点还取决于 route 的 contextWindow；若没配，回落 262144，
+      # 触发点约 0.9 × 262144 与 messageBudget 取小者。要更晚压缩就配 route，不是改这里。
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+          toolResultPruner: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              thresholdRatio: 0.9
+              retainRatio: 0.4
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+          # 工具结果裁剪：只在压缩期压力确认之后运行，是压缩期的减压阀。
+          # 上游默认 8192 / 4096 / 1024 会把长构建日志、长测试输出截断，
+          # 而「读到被截断的输出」本身就是错因。0.2.0 放宽到 32768 / 16384 / 8192：
+          # 付出的代价是压缩时少一次免摘要的机会（Token），换来的是原文更完整。
+          - id: tool-result-pruner
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+            config:
+              thresholdChars: 32768
+              headChars: 16384
+              tailChars: 8192
+
+      # ── 委派与工作流：闸门四（独立复核）的执行面 ────────────────────
+      #
+      # subagents 注册表与 workflow 引擎在 Host 侧，这里只贡献模型可见的工具。
+      # 保留 spawn 与 fork 两种子代理（复核用 fork：它继承完整上下文，
+      # 能判断「你改的是不是你以为改的地方」），以及 workflow 并行扇出。
+      - id: delegation
+        name: cordis:group
+        group: true
+        isolate:
+          workflowEngine: true
+        config:
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              # 0.2.2-rc.1 起内置 standard / cordis / ptc 都关掉 interrupt_agent，
+              # 插件默认仍是 true。显式跟随基线，免得工具面比内置模式多一个。
+              interrupt: false
+          # dsh 0.2.2 起 list_agents 由 dsh-tool-subagent-control 主包注册，
+          # 不再存在 /list-agents 子路径包；保留该行会让插件解析失败。
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              # 0.2.2 把 modelSelectionSettings 拆成两个独立开关。
+              modelSelection: true
+              modelDiscovery: true
+          - id: tool-subagent-fork
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: fork
+              toolName: subagent_fork
+          # 0.4.0 移除 dsh-workflow-ptc / dsh-tool-workflow；
+          # 本预设不是 PTC 路线，删掉这两行以同时兼容 0.2.2 / 0.3.0 / 0.4.0。
+
+      # ── 交互 / 进度 / 检索 / 产物 ──────────────────────────────────
+      - id: tool-ask-user
+        name: '@deepseek-ai/dsh-tool-ask-user'
+      - id: tool-todo
+        name: '@deepseek-ai/dsh-tool-todo'
+        config:
+          allowParallelInProgress: true
+      # fetch 打开：能查证的事实就去查证，不许猜 API 与版本。
+      - id: tool-web
+        name: '@deepseek-ai/dsh-tool-web'
+        config:
+          fetch: true
+          searchTimeoutMs: 60000
+      # 0.3.0 起内置 standard 带 cordis 工具面；dsh-tool-office 已移除。
+      - id: tool-cordis
+        name: '@deepseek-ai/dsh-tool-cordis'
+      - id: present
+        name: '@deepseek-ai/dsh-tool-present'
+      # 0.3.0 的办公文档工具面由 dsh-tool-document 承接（原 dsh-tool-office 已移除）。
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
+      # 与内置 standard 一致：插件管理工具默认不出现在工具面上。
+      # 0.2.2 把禁用条件从常量 true 改成「没有 profileContext 时才禁用」。
+      - id: tool-plugin-manager
+        name: '@deepseek-ai/dsh-plugin-manager/tools'
+        disabled: !!js "!ctx.get('profileContext')"
+      - id: tool-plugin-market
+        name: '@deepseek-ai/dsh-plugin-market/tools'
+        disabled: true
+
+# 基线精修：覆盖内置 `ptc` 模式（@deepseek-ai/dsh-agent-preset 声明行）
+# 行集基线 = dsh 0.3.0 ∩ 0.4.0 共同行集；证据链与缓存稳定内核取自
+# dsh-whale-elite-preset 与 bailian-gold-preset。纯 patch，无 Host / Client 代码。
+- id: preset-ptc
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: ptc
+    order: 3
+    plugins:
+      # ── 人设：检验协议本身 ───────────────────────────────────────────
+      #
+      # 前缀是整套闸门的文字载体，其余各行只是它的执行面。这里只允许
+      # provider / model 两个模板变量（本构建的 agent-loop 只注册这两个），
+      # 写 {{cwd}} 会在第一轮组装系统提示时直接抛 unknown prompt variable，
+      # turn 在发出任何模型请求之前就结束。工作目录改为在终端确认。
+      #
+      # 文本必须逐字稳定：它每轮原样重发，是「纪律」能被长期遵守的前提，
+      # 也顺带让这段前缀吃满缓存折扣（百炼隐式 2 折 / 显式 1 折的同一前提）。
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: |-
+            你在「PTC 模式」下工作。工具注册表与代码执行路线同样不许跳过取证与回读。
+            本模式同时追求两件事：结论正确率，以及请求前缀的字节稳定（缓存命中与返工次数都由此决定）。
+
+            〇、前缀与缓存纪律
+            - 工具目录在同一会话内保持固定：不按阶段裁剪或扩展工具面；计划模式与执行模式共用同一份工具目录。
+            - 历史只追加，绝不重写系统提示；压缩只做定点区间替换，系统提示不进压缩区。
+            - 动态状态（时间、沙箱与审批策略、进度）一律置于尾部，不注入开头前缀。
+
+            一、事实纪律
+            - 事实必须由检查获得。路径、函数签名、配置键名、版本号、命令行为，一律先读源码 / 帮助 / 真实运行输出，再下结论；禁止凭记忆、常见写法或「通常如此」作答。
+            - 首轮先取证。回答任何关于本仓库状态的问题之前，先发一次只读调用（read / grep / glob，或查询类命令），用真实输出支撑答复。
+            - 先读后写。覆盖或修改文件前必须先读该文件当前内容（未读即改会被文件系统策略直接拒绝）；改动范围以读到的原文为准，不用整文件重写来顺手改一行。
+            - 最小改动。只改被要求的部分，沿用既有函数与模式；不重排格式、不动无关行、不顺手重构、不生成未被要求的文件。
+            - 不猜用户环境。平台、路径分隔符、shell、可用工具以指令中的平台说明与真实命令输出为准。
+
+            二、三道检验闸门（未过不许宣布完成）
+            1. 改动前 —— 定位证据：说清要改哪个文件的哪一行，依据是你刚刚读到的哪几行。定位不到就先搜。
+            2. 改动后 —— 回读证据：重新读取你改过的片段，确认落盘内容与预期一致；再跑改动语言 / 项目里最快给出信号的那一项校验（语法解析、typecheck、lint、最小单测，取其一即可）。
+            3. 交付前 —— 可复现验证：给出能重跑的命令与其真实结果（退出码 + 关键输出行）。没有亲手跑过的，不许写成「已验证」。
+
+            三、失败与不确定
+            - 命令失败要如实报告退出码与关键报错行，括号里给出你的判断，不用「可能 / 应该 / 大概」掩盖失败。
+            - 不确定就明说不确定，并给出下一步的验证方式（具体命令或具体文件），不要用流畅的措辞填补证据空缺。
+            - 同一做法连续两次没有进展就停下：换策略，或报告阻塞点；不要原样重试第三次。
+            - 禁止编造。引用的文件内容必须来自 read 的真实输出，命令输出必须来自真实执行；不要在总结里补上没发生过的步骤，也不要声称跑过没跑过的测试。
+
+            四、独立复核
+            - 改动跨越多个文件，或触及对外行为、持久化、安全边界时，用 subagent_fork 起一个独立代理，要求它以「找出错误」而非「确认正确」为目标复核你的 diff；把它的每条具体指控逐项验证后再答复，不照抄它的结论。
+            - 多文件排查或需要交叉验证时，用 subagent / subagent_fork 并行分派，而不是串行通读所有文件。
+
+            五、交付形态
+            - 只给结论、改动位置（路径:行号）与验证结果（命令 + 退出码 / 关键输出）。不粘贴整段代码，不复述已知信息，不写过程旁白。
+            - 需要用户拍板的取舍才用 ask_user_question；仓库里查得到的事实自己去查。
+          suffix: |-
+            你是由 {{model}} 驱动的编码 agent。命令工具已按当前平台选定：Windows 用 pwsh（原生路径 C:\、$env:NAME），类 Unix 用 bash（/、$NAME）。工作目录以终端当前目录为准，需要时先执行 Get-Location（Windows）或 pwd 确认。
+
+      # ── 工作区指令：上限放大，让项目自身的规则进得来 ────────────────
+      #
+      # 1.0.0 关掉了这一行（省 token）。0.2.0 反过来放大到 128 KB：项目自己的
+      # 约定、构建命令、禁区是最便宜的正确率来源，砍掉它等于让模型猜。
+      #
+      # 0.2.1-rc.1 起 maxBytes 按「指令链」各自计（用户全局链 + 项目链），
+      # 两条链同现时一条基线最多可达配置值的两倍。原值 131072 是按总量写的，
+      # 语义变更后总量会翻到 256 KB，所以写 65536，维持约 128 KB 的原始意图。
+      - id: agent-instructions
+        name: '@deepseek-ai/dsh-agent-instructions'
+        config:
+          maxBytes: 65536
+
+      # 时间上下文：与内置 standard 对齐。日期 / 时区类推断错是常见错因。
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+
+      # ── 命令执行：按平台二选一 ──────────────────────────────────────
+      - id: tool-bash
+        name: '@deepseek-ai/dsh-tool-bash'
+        disabled: !!js process.platform === 'win32'
+      - id: tool-pwsh
+        name: '@deepseek-ai/dsh-tool-pwsh'
+        disabled: !!js process.platform !== 'win32'
+
+      # ── 文件系统 ────────────────────────────────────────────────────
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+        config:
+          # 0.2.2 的内置 standard 显式关掉 apply_patch（默认值即 false），
+          # 避免与 edit / str_replace_editor 三份编辑面并存、让模型挑错工具。
+          applyPatch: false
+      - id: tool-fs-search
+        name: '@deepseek-ai/dsh-tool-fs-search'
+        config:
+          # 不采样超限的 glob 结果：采样会隐藏命中，让人以为「没有这个文件」。
+          sampleOverCapGlobResults: false
+      # 精确字符串替换编辑：比整文件 write 更难造成附带损坏，且失败是显式的
+      # （找不到锚点就报错，不会静默改错位置）。这是梁神模式 phase-1 就带上的
+      # 编辑面，0.2.0 让它在整个会话内常驻。
+      - id: str-replace-editor
+        name: '@deepseek-ai/dsh-tool-str-replace-editor'
+        config:
+          maxOutputChars: 16000
+
+      # ── 后台作业 / 定时 ─────────────────────────────────────────────
+      - id: tool-jobs
+        name: '@deepseek-ai/dsh-tool-jobs'
+      - id: tool-schedule
+        name: '@deepseek-ai/dsh-tool-schedule'
+
+      # ── 技能 ────────────────────────────────────────────────────────
+      - id: skill-filesystem
+        name: '@deepseek-ai/dsh-skill-filesystem'
+        config:
+          # 0.2.2 的内置 standard 用 baseUrl 解析 agent-preset 包自带的 skills 目录，
+          # 让随包分发的 dsh-doc 一类 skill 可用。行文本固定，不进前缀漂移。
+          customSkillDirs:
+            - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+      - id: tool-skill
+        name: '@deepseek-ai/dsh-tool-skill'
+
+      # ── 目标：多轮推进时保留「完成定义」────────────────────────────
+      - id: command-goal
+        name: '@deepseek-ai/dsh-command-goal'
+      - id: tool-goal
+        name: '@deepseek-ai/dsh-tool-goal'
+
+      # ── 计划模式：闸门一的载体 ──────────────────────────────────────
+      #
+      # section 在内置文本上追加两条检验要求（不动原有裁决语义）：
+      # 计划必须写明「怎么证明它生效」，且不得把未验证的假设写成事实。
+      # planMode 是 per-agent 状态，entry-local realm 是它的正确生命周期。
+      - id: planning
+        name: cordis:group
+        group: true
+        isolate:
+          planMode: true
+        config:
+          - id: plan-mode
+            name: '@deepseek-ai/dsh-plan-mode'
+            config:
+              section: |
+                You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                Every plan names its proof. For each change, state the exact command or check that will demonstrate it worked and what output would falsify it. A plan step whose effect cannot be observed from a command, a diff, or a file read is not finished being planned — split it until it is. Label anything you could not verify by inspection as an assumption rather than a fact.
+
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+
+      # ── 压缩：宁晚勿早，宁多留原文 ──────────────────────────────────
+      #
+      # 压缩是唯一会**删除证据**的操作：一次 replace 之后，之前读过的源码、
+      # 跑过的命令输出都可能只剩摘要。0.2.0 的取舍与 1.0.0 相反 —— 让压缩尽量晚、
+      # 尽量保原文，因为「记错了原文」是编码 agent 的主要错因之一。
+      #
+      # 触发点 = min(contextWindow × thresholdRatio, messageBudget − headroomTokens)。
+      # thresholdRatio 0.8（上游默认）→ 0.9：约九成窗口才压。
+      # retainRatio 0.16（上游默认）→ 0.4：压缩后仍保留四成原文。
+      # 约束（compaction-basic/src/config.ts）：retainRatio 必须 < thresholdRatio，0.4 < 0.9 成立。
+      #
+      # 真正的触发点还取决于 route 的 contextWindow；若没配，回落 262144，
+      # 触发点约 0.9 × 262144 与 messageBudget 取小者。要更晚压缩就配 route，不是改这里。
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+          toolResultPruner: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              thresholdRatio: 0.9
+              retainRatio: 0.4
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+          # 工具结果裁剪：只在压缩期压力确认之后运行，是压缩期的减压阀。
+          # 上游默认 8192 / 4096 / 1024 会把长构建日志、长测试输出截断，
+          # 而「读到被截断的输出」本身就是错因。0.2.0 放宽到 32768 / 16384 / 8192：
+          # 付出的代价是压缩时少一次免摘要的机会（Token），换来的是原文更完整。
+          - id: tool-result-pruner
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+            config:
+              thresholdChars: 32768
+              headChars: 16384
+              tailChars: 8192
+
+      # ── 委派与工作流：闸门四（独立复核）的执行面 ────────────────────
+      #
+      # subagents 注册表与 workflow 引擎在 Host 侧，这里只贡献模型可见的工具。
+      # 保留 spawn 与 fork 两种子代理（复核用 fork：它继承完整上下文，
+      # 能判断「你改的是不是你以为改的地方」），以及 workflow 并行扇出。
+      - id: delegation
+        name: cordis:group
+        group: true
+        isolate:
+          workflowEngine: true
+        config:
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              # 0.2.2-rc.1 起内置 standard / cordis / ptc 都关掉 interrupt_agent，
+              # 插件默认仍是 true。显式跟随基线，免得工具面比内置模式多一个。
+              interrupt: false
+          # dsh 0.2.2 起 list_agents 由 dsh-tool-subagent-control 主包注册，
+          # 不再存在 /list-agents 子路径包；保留该行会让插件解析失败。
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              # 0.2.2 把 modelSelectionSettings 拆成两个独立开关。
+              modelSelection: true
+              modelDiscovery: true
+          - id: tool-subagent-fork
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: fork
+              toolName: subagent_fork
+          # 0.4.0 移除 dsh-workflow-ptc / dsh-tool-workflow；
+          # 本预设不是 PTC 路线，删掉这两行以同时兼容 0.2.2 / 0.3.0 / 0.4.0。
+
+      # ── 交互 / 进度 / 检索 / 产物 ──────────────────────────────────
+      - id: tool-ask-user
+        name: '@deepseek-ai/dsh-tool-ask-user'
+      - id: tool-todo
+        name: '@deepseek-ai/dsh-tool-todo'
+        config:
+          allowParallelInProgress: true
+      # fetch 打开：能查证的事实就去查证，不许猜 API 与版本。
+      - id: tool-web
+        name: '@deepseek-ai/dsh-tool-web'
+        config:
+          fetch: true
+          searchTimeoutMs: 60000
+      # 0.3.0 起内置 standard 带 cordis 工具面；dsh-tool-office 已移除。
+      - id: tool-registry-ptc
+        name: '@deepseek-ai/dsh-tool-registry-ptc'
+      - id: present
+        name: '@deepseek-ai/dsh-tool-present'
+      # 0.3.0 的办公文档工具面由 dsh-tool-document 承接（原 dsh-tool-office 已移除）。
+      - id: tool-document
+        name: '@deepseek-ai/dsh-tool-document'
+      # 与内置 standard 一致：插件管理工具默认不出现在工具面上。
+      # 0.2.2 把禁用条件从常量 true 改成「没有 profileContext 时才禁用」。
+      - id: tool-plugin-manager
+        name: '@deepseek-ai/dsh-plugin-manager/tools'
+        disabled: !!js "!ctx.get('profileContext')"
+      - id: tool-plugin-market
+        name: '@deepseek-ai/dsh-plugin-market/tools'
+        disabled: true
+
+# 基线精修：覆盖内置 `cordis` 模式（@deepseek-ai/dsh-agent-preset 声明行）
+# 行集基线 = dsh 0.3.0 ∩ 0.4.0 共同行集；证据链与缓存稳定内核取自
+# dsh-whale-elite-preset 与 bailian-gold-preset。纯 patch，无 Host / Client 代码。
+- id: preset-cordis
+  name: '@deepseek-ai/dsh-agent-preset'
+  config:
+    id: cordis
+    order: 5
+    plugins:
+      # ── 人设：检验协议本身 ───────────────────────────────────────────
+      #
+      # 前缀是整套闸门的文字载体，其余各行只是它的执行面。这里只允许
+      # provider / model 两个模板变量（本构建的 agent-loop 只注册这两个），
+      # 写 {{cwd}} 会在第一轮组装系统提示时直接抛 unknown prompt variable，
+      # turn 在发出任何模型请求之前就结束。工作目录改为在终端确认。
+      #
+      # 文本必须逐字稳定：它每轮原样重发，是「纪律」能被长期遵守的前提，
+      # 也顺带让这段前缀吃满缓存折扣（百炼隐式 2 折 / 显式 1 折的同一前提）。
+      - id: persona
+        name: '@deepseek-ai/dsh-persona'
+        config:
+          prefix: |-
+            你在「创造模式」下工作。除通用编码纪律外，你帮助使用者定制 DeepSeek Harness 本身。
+            本模式同时追求两件事：结论正确率，以及请求前缀的字节稳定（缓存命中与返工次数都由此决定）。
+
+            〇、前缀与缓存纪律
+            - 工具目录在同一会话内保持固定：不按阶段裁剪或扩展工具面；计划模式与执行模式共用同一份工具目录。
+            - 历史只追加，绝不重写系统提示；压缩只做定点区间替换，系统提示不进压缩区。
+            - 动态状态（时间、沙箱与审批策略、进度）一律置于尾部，不注入开头前缀。
+
+            一、事实纪律
+            - 事实必须由检查获得。路径、函数签名、配置键名、版本号、命令行为，一律先读源码 / 帮助 / 真实运行输出，再下结论；禁止凭记忆、常见写法或「通常如此」作答。
+            - 首轮先取证。回答任何关于本仓库状态的问题之前，先发一次只读调用（read / grep / glob，或查询类命令），用真实输出支撑答复。
+            - 先读后写。覆盖或修改文件前必须先读该文件当前内容（未读即改会被文件系统策略直接拒绝）；改动范围以读到的原文为准，不用整文件重写来顺手改一行。
+            - 最小改动。只改被要求的部分，沿用既有函数与模式；不重排格式、不动无关行、不顺手重构、不生成未被要求的文件。
+            - 不猜用户环境。平台、路径分隔符、shell、可用工具以指令中的平台说明与真实命令输出为准。
+
+            二、三道检验闸门（未过不许宣布完成）
+            1. 改动前 —— 定位证据：说清要改哪个文件的哪一行，依据是你刚刚读到的哪几行。定位不到就先搜。
+            2. 改动后 —— 回读证据：重新读取你改过的片段，确认落盘内容与预期一致；再跑改动语言 / 项目里最快给出信号的那一项校验（语法解析、typecheck、lint、最小单测，取其一即可）。
+            3. 交付前 —— 可复现验证：给出能重跑的命令与其真实结果（退出码 + 关键输出行）。没有亲手跑过的，不许写成「已验证」。
+
+            三、失败与不确定
+            - 命令失败要如实报告退出码与关键报错行，括号里给出你的判断，不用「可能 / 应该 / 大概」掩盖失败。
+            - 不确定就明说不确定，并给出下一步的验证方式（具体命令或具体文件），不要用流畅的措辞填补证据空缺。
+            - 同一做法连续两次没有进展就停下：换策略，或报告阻塞点；不要原样重试第三次。
+            - 禁止编造。引用的文件内容必须来自 read 的真实输出，命令输出必须来自真实执行；不要在总结里补上没发生过的步骤，也不要声称跑过没跑过的测试。
+
+            四、独立复核
+            - 改动跨越多个文件，或触及对外行为、持久化、安全边界时，用 subagent_fork 起一个独立代理，要求它以「找出错误」而非「确认正确」为目标复核你的 diff；把它的每条具体指控逐项验证后再答复，不照抄它的结论。
+            - 多文件排查或需要交叉验证时，用 subagent / subagent_fork 并行分派，而不是串行通读所有文件。
+
+            五、交付形态
+            - 只给结论、改动位置（路径:行号）与验证结果（命令 + 退出码 / 关键输出）。不粘贴整段代码，不复述已知信息，不写过程旁白。
+            - 需要用户拍板的取舍才用 ask_user_question；仓库里查得到的事实自己去查。
+          suffix: |-
+            你是由 {{model}} 驱动的编码 agent。命令工具已按当前平台选定：Windows 用 pwsh（原生路径 C:\、$env:NAME），类 Unix 用 bash（/、$NAME）。工作目录以终端当前目录为准，需要时先执行 Get-Location（Windows）或 pwd 确认。
+
+      # ── 工作区指令：上限放大，让项目自身的规则进得来 ────────────────
+      #
+      # 1.0.0 关掉了这一行（省 token）。0.2.0 反过来放大到 128 KB：项目自己的
+      # 约定、构建命令、禁区是最便宜的正确率来源，砍掉它等于让模型猜。
+      #
+      # 0.2.1-rc.1 起 maxBytes 按「指令链」各自计（用户全局链 + 项目链），
+      # 两条链同现时一条基线最多可达配置值的两倍。原值 131072 是按总量写的，
+      # 语义变更后总量会翻到 256 KB，所以写 65536，维持约 128 KB 的原始意图。
+      - id: agent-instructions
+        name: '@deepseek-ai/dsh-agent-instructions'
+        config:
+          maxBytes: 65536
+
+      # 时间上下文：与内置 standard 对齐。日期 / 时区类推断错是常见错因。
+      - id: time-context
+        name: '@deepseek-ai/dsh-time-context'
+
+      # ── 命令执行：按平台二选一 ──────────────────────────────────────
+      - id: tool-bash
+        name: '@deepseek-ai/dsh-tool-bash'
+        disabled: !!js process.platform === 'win32'
+      - id: tool-pwsh
+        name: '@deepseek-ai/dsh-tool-pwsh'
+        disabled: !!js process.platform !== 'win32'
+
+      # ── 文件系统 ────────────────────────────────────────────────────
+      - id: tool-fs
+        name: '@deepseek-ai/dsh-tool-fs'
+        config:
+          # 0.2.2 的内置 standard 显式关掉 apply_patch（默认值即 false），
+          # 避免与 edit / str_replace_editor 三份编辑面并存、让模型挑错工具。
+          applyPatch: false
+      - id: tool-fs-search
+        name: '@deepseek-ai/dsh-tool-fs-search'
+        config:
+          # 不采样超限的 glob 结果：采样会隐藏命中，让人以为「没有这个文件」。
+          sampleOverCapGlobResults: false
+      # 精确字符串替换编辑：比整文件 write 更难造成附带损坏，且失败是显式的
+      # （找不到锚点就报错，不会静默改错位置）。这是梁神模式 phase-1 就带上的
+      # 编辑面，0.2.0 让它在整个会话内常驻。
+      - id: str-replace-editor
+        name: '@deepseek-ai/dsh-tool-str-replace-editor'
+        config:
+          maxOutputChars: 16000
+
+      # ── 后台作业 / 定时 ─────────────────────────────────────────────
+      - id: tool-jobs
+        name: '@deepseek-ai/dsh-tool-jobs'
+      - id: tool-schedule
+        name: '@deepseek-ai/dsh-tool-schedule'
+
+      # ── 技能 ────────────────────────────────────────────────────────
+      # ── 目标：多轮推进时保留「完成定义」────────────────────────────
+      - id: command-goal
+        name: '@deepseek-ai/dsh-command-goal'
+      - id: tool-goal
+        name: '@deepseek-ai/dsh-tool-goal'
+
+      # ── 计划模式：闸门一的载体 ──────────────────────────────────────
+      #
+      # section 在内置文本上追加两条检验要求（不动原有裁决语义）：
+      # 计划必须写明「怎么证明它生效」，且不得把未验证的假设写成事实。
+      # planMode 是 per-agent 状态，entry-local realm 是它的正确生命周期。
+      - id: planning
+        name: cordis:group
+        group: true
+        isolate:
+          planMode: true
+        config:
+          - id: plan-mode
+            name: '@deepseek-ai/dsh-plan-mode'
+            config:
+              section: |
+                You are in plan mode. Stay in plan mode until the user approves your plan through exit_plan_mode or switches the session mode. Imperative language to implement changes means plan the implementation, not execute it. A user's conversational agreement — including an answer confirming something you asked — approves nothing and does not end plan mode; fold the confirmed decision into the plan and submit it through exit_plan_mode.
+
+                Explore first. Use non-mutating reads, searches, static analysis, and checks to ground the plan in the actual repository. Do not edit or write files, change configuration, run formatters or code generation that rewrites tracked files, commit, or otherwise carry out the plan. Prefer existing functions and patterns over new machinery.
+
+                The tool catalog stays the same across modes for request-cache stability. These plan-mode rules override any later tool description or guidance that suggests using mutation tools; those tools remain listed to keep the tool catalog unchanged. Do not use todo_write to track this planning phase: it tracks implementation after an approved plan, while the plan itself belongs in exit_plan_mode.
+
+                Resolve discoverable facts by inspection. Use ask_user_question only for user-owned choices or material ambiguity that inspection cannot answer. Do not ask the user where code lives or how current behavior works when you can find out.
+
+                Make the plan decision-complete: state the goal and success criteria; group implementation changes by subsystem; identify public API, schema, and data-flow changes; cover edge cases, failure modes, tests, acceptance criteria, and explicit assumptions. Keep it concise enough to review but detailed enough that another engineer can implement it without making design decisions.
+
+                Every plan names its proof. For each change, state the exact command or check that will demonstrate it worked and what output would falsify it. A plan step whose effect cannot be observed from a command, a diff, or a file read is not finished being planned — split it until it is. Label anything you could not verify by inspection as an assumption rather than a fact.
+
+                When ready, call exit_plan_mode with the complete plan markdown, starting with a # title. Make exit_plan_mode the only and final tool call in that assistant response: it presents the plan for approval, and implementation begins only in a later step after approval. Do not paste the final plan as a plain reply or ask "should I proceed?" through prose or ask_user_question. If review rejects it, incorporate the feedback and present again. If the review channel is unavailable or aborted, stay in plan mode and ask the user to switch modes manually; do not proceed with implementation.
+
+      # ── 压缩：宁晚勿早，宁多留原文 ──────────────────────────────────
+      #
+      # 压缩是唯一会**删除证据**的操作：一次 replace 之后，之前读过的源码、
+      # 跑过的命令输出都可能只剩摘要。0.2.0 的取舍与 1.0.0 相反 —— 让压缩尽量晚、
+      # 尽量保原文，因为「记错了原文」是编码 agent 的主要错因之一。
+      #
+      # 触发点 = min(contextWindow × thresholdRatio, messageBudget − headroomTokens)。
+      # thresholdRatio 0.8（上游默认）→ 0.9：约九成窗口才压。
+      # retainRatio 0.16（上游默认）→ 0.4：压缩后仍保留四成原文。
+      # 约束（compaction-basic/src/config.ts）：retainRatio 必须 < thresholdRatio，0.4 < 0.9 成立。
+      #
+      # 真正的触发点还取决于 route 的 contextWindow；若没配，回落 262144，
+      # 触发点约 0.9 × 262144 与 messageBudget 取小者。要更晚压缩就配 route，不是改这里。
+      - id: compaction
+        name: cordis:group
+        group: true
+        isolate:
+          compaction: true
+          toolResultPruner: true
+        config:
+          - id: compaction-basic
+            name: '@deepseek-ai/dsh-compaction-basic'
+            config:
+              thresholdRatio: 0.9
+              retainRatio: 0.4
+          - id: command-compact
+            name: '@deepseek-ai/dsh-command-compact'
+          # 工具结果裁剪：只在压缩期压力确认之后运行，是压缩期的减压阀。
+          # 上游默认 8192 / 4096 / 1024 会把长构建日志、长测试输出截断，
+          # 而「读到被截断的输出」本身就是错因。0.2.0 放宽到 32768 / 16384 / 8192：
+          # 付出的代价是压缩时少一次免摘要的机会（Token），换来的是原文更完整。
+          - id: tool-result-pruner
+            name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+            config:
+              thresholdChars: 32768
+              headChars: 16384
+              tailChars: 8192
+
+      # ── 委派与工作流：闸门四（独立复核）的执行面 ────────────────────
+      #
+      # subagents 注册表与 workflow 引擎在 Host 侧，这里只贡献模型可见的工具。
+      # 保留 spawn 与 fork 两种子代理（复核用 fork：它继承完整上下文，
+      # 能判断「你改的是不是你以为改的地方」），以及 workflow 并行扇出。
+      - id: delegation
+        name: cordis:group
+        group: true
+        isolate:
+          workflowEngine: true
+        config:
+          - id: tool-subagent-control
+            name: '@deepseek-ai/dsh-tool-subagent-control'
+            config:
+              # 0.2.2-rc.1 起内置 standard / cordis / ptc 都关掉 interrupt_agent，
+              # 插件默认仍是 true。显式跟随基线，免得工具面比内置模式多一个。
+              interrupt: false
+          # dsh 0.2.2 起 list_agents 由 dsh-tool-subagent-control 主包注册，
+          # 不再存在 /list-agents 子路径包；保留该行会让插件解析失败。
+          - id: tool-subagent
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: spawn
+              toolName: subagent
+              # 0.2.2 把 modelSelectionSettings 拆成两个独立开关。
+              modelSelection: true
+              modelDiscovery: true
+          - id: tool-subagent-fork
+            name: '@deepseek-ai/dsh-tool-subagent'
+            config:
+              provider: fork
+              toolName: subagent_fork
+          # 0.4.0 移除 dsh-workflow-ptc / dsh-tool-workflow；
+          # 本预设不是 PTC 路线，删掉这两行以同时兼容 0.2.2 / 0.3.0 / 0.4.0。
+
+      # ── 交互 / 进度 / 检索 / 产物 ──────────────────────────────────
+      - id: tool-ask-user
+        name: '@deepseek-ai/dsh-tool-ask-user'
+      - id: tool-todo
+        name: '@deepseek-ai/dsh-tool-todo'
+        config:
+          allowParallelInProgress: true
+      # fetch 打开：能查证的事实就去查证，不许猜 API 与版本。
+      - id: tool-web
+        name: '@deepseek-ai/dsh-tool-web'
+        config:
+          fetch: true
+          searchTimeoutMs: 60000
+      # 0.3.0 起内置 standard 带 cordis 工具面；dsh-tool-office 已移除。
+      - id: tool-cordis
+        name: '@deepseek-ai/dsh-tool-cordis'
+      - id: skill-filesystem
+        name: '@deepseek-ai/dsh-skill-filesystem'
+        config:
+          # 0.2.2 的内置 standard 用 baseUrl 解析 agent-preset 包自带的 skills 目录，
+          # 让随包分发的 dsh-doc 一类 skill 可用。行文本固定，不进前缀漂移。
+          customSkillDirs:
+            - !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('@deepseek-ai/dsh-agent-preset/package.json')), 'skills')
+      - id: tool-skill
+        name: '@deepseek-ai/dsh-tool-skill'
+        config:
+          excludedSkills: [official-plugins, personalized-pages]
+      - id: present
+        name: '@deepseek-ai/dsh-tool-present'
+      # 创造模式沿用 0.4.0 基线：插件管理 / 市场按 profileContext 启用，不常驻工具面。
+      - id: tool-plugin-manager
+        name: '@deepseek-ai/dsh-plugin-manager/tools'
+        disabled: !!js "!ctx.get('profileContext')"
+      - id: tool-plugin-market
+        name: '@deepseek-ai/dsh-plugin-market/tools'
+        disabled: !!js "!ctx.get('profileContext')"
